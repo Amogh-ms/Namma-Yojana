@@ -230,7 +230,7 @@ app.post("/api/chat", async (req, res) => {
       language: translateToEnglish ? "en-IN" : safeLanguage,
     });
   } catch (err: unknown) {
-    console.error("Chat API error:", err);
+    console.error("Chat API error:", safeErrorSummary(err));
     const maybeStatus =
       typeof err === "object" && err !== null && "status" in err
         ? (err as { status?: unknown }).status
@@ -304,7 +304,7 @@ app.post("/api/transcribe", async (req, res) => {
 
     res.json({ transcript });
   } catch (err) {
-    console.error("Transcribe API error:", err);
+    console.error("Transcribe API error:", safeErrorSummary(err));
     res.status(500).json({
       error: "Audio transcription failed. Please verify the file format (MP3, WAV, M4A, WEBM, or OGG).",
     });
@@ -374,7 +374,7 @@ app.post("/api/tts", async (req, res) => {
       mimeType: "audio/wav",
     });
   } catch (err) {
-    console.error("TTS API error:", err);
+    console.error("TTS API error:", safeErrorSummary(err));
     res.status(500).json({
       error: "Could not synthesize voice audio right now.",
     });
@@ -420,7 +420,7 @@ app.post("/api/translate-text", async (req, res) => {
 
     res.json({ translated, targetLanguage });
   } catch (err) {
-    console.error("Translate text API error:", err);
+    console.error("Translate text API error:", safeErrorSummary(err));
     res.status(500).json({ error: "Unable to translate text right now." });
   }
 });
@@ -539,12 +539,12 @@ app.post("/api/translate-batch", async (req, res) => {
 
     res.json({ translations: results, targetLanguage: safeLang });
   } catch (err) {
-    console.error("Batch translate API error:", err);
+    console.error("Batch translate API error:", safeErrorSummary(err));
     res.status(500).json({ error: "Unable to translate page strings right now." });
   }
 });
 
-// 3d. Daily Government Yojana Updates via live Google Search grounding
+// 3d. Daily Government Yojana Updates from live official RSS & gov.in news feeds
 interface DailyUpdateItem {
   title: string;
   portal: string;
@@ -566,36 +566,135 @@ interface DailyUpdatesPayload {
 const dailyUpdatesCache = new Map<string, { expiresAt: number; payload: DailyUpdatesPayload }>();
 const DAILY_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
-function parseDailyUpdateLines(rawText: string): { items: DailyUpdateItem[]; summary: string } {
-  const lines = rawText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
+function safeErrorSummary(err: unknown): string {
+  if (typeof err === "object" && err !== null) {
+    const status = "status" in err ? (err as { status?: unknown }).status : undefined;
+    const msg = "message" in err ? String((err as { message?: unknown }).message || "") : "";
+    return `${status ? `[${status}] ` : ""}${msg.slice(0, 220)}`;
+  }
+  return String(err).slice(0, 220);
+}
 
-  const items: DailyUpdateItem[] = [];
-  const summaryLines: string[] = [];
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
-  for (const line of lines) {
-    const cleaned = line.replace(/^[-*•\d.)\s]+/, "").trim();
-    if (cleaned.startsWith("UPDATE|") || cleaned.startsWith("UPDATE |")) {
-      const parts = cleaned.split("|").map((p) => p.trim());
-      // Expected: UPDATE | title | portal | date | category | summary | url
-      const title = parts[1] || "";
-      const portal = parts[2] || "Official Govt Portal";
-      const date = parts[3] || "";
-      const category = parts[4] || "Yojana Update";
-      const summary = parts[5] || "";
-      const urlCandidate = parts[6] || "";
-      const safeUrl = /^https?:\/\//i.test(urlCandidate) ? urlCandidate : "";
-      if (title && summary) {
-        items.push({ title, portal, date, category, summary, url: safeUrl });
-      }
-    } else if (!cleaned.startsWith("```")) {
-      summaryLines.push(cleaned);
+interface RawFeedEntry {
+  title: string;
+  portal: string;
+  date: string;
+  timestamp: number;
+  category: string;
+  summary: string;
+  url: string;
+}
+
+function parseRssFeed(xml: string, fallbackPortal: string, defaultCategory: string): RawFeedEntry[] {
+  const blocks = xml.match(/<item>[\s\S]*?<\/item>/gi) || [];
+  const parsed: RawFeedEntry[] = [];
+
+  for (const block of blocks) {
+    const titleRaw = (block.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || "";
+    const linkRaw = (block.match(/<link>([\s\S]*?)<\/link>/i) || [])[1] || "";
+    const dateRaw = (block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i) || [])[1] || "";
+    const sourceRaw = (block.match(/<source[^>]*>([\s\S]*?)<\/source>/i) || [])[1] || "";
+    const descRaw = (block.match(/<description>([\s\S]*?)<\/description>/i) || [])[1] || "";
+
+    const fullTitle = decodeXmlEntities(titleRaw);
+    const link = decodeXmlEntities(linkRaw);
+    const source = decodeXmlEntities(sourceRaw) || fallbackPortal;
+    const desc = decodeXmlEntities(descRaw);
+    const cleanTitle = fullTitle.replace(/\s*[-–|]\s*[^-–|]+$/, (tail) =>
+      source && tail.toLowerCase().includes(source.toLowerCase().slice(0, 8)) ? "" : tail
+    ).trim();
+
+    if (!cleanTitle || !/^https?:\/\//i.test(link)) continue;
+
+    const ts = dateRaw ? Date.parse(dateRaw) : 0;
+    const formattedDate =
+      ts && Number.isFinite(ts)
+        ? new Date(ts).toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+
+    const summaryText =
+      desc && desc.length > 20 && desc.toLowerCase() !== cleanTitle.toLowerCase()
+        ? desc.slice(0, 220)
+        : `Official notice or report via ${source}. Open the verified link for complete eligibility and portal steps.`;
+
+    parsed.push({
+      title: cleanTitle.slice(0, 160),
+      portal: source.slice(0, 60),
+      date: formattedDate,
+      timestamp: Number.isFinite(ts) ? ts : 0,
+      category: defaultCategory,
+      summary: summaryText,
+      url: link,
+    });
+  }
+
+  return parsed;
+}
+
+async function fetchLiveGovernmentFeeds(): Promise<RawFeedEntry[]> {
+  const feedConfigs = [
+    {
+      url: "https://news.google.com/rss/search?q=Karnataka+Gruha+Lakshmi+OR+Gruha+Jyothi+OR+Anna+Bhagya+OR+Yuva+Nidhi+OR+Seva+Sindhu&hl=en-IN&gl=IN&ceid=IN:en",
+      portal: "Karnataka Updates",
+      category: "Karnataka Schemes",
+    },
+    {
+      url: "https://news.google.com/rss/search?q=PM+Kisan+OR+Ayushman+Bharat+OR+PM+Awas+Yojana+site:gov.in&hl=en-IN&gl=IN&ceid=IN:en",
+      portal: "India Gov Portal",
+      category: "Central Schemes",
+    },
+    {
+      url: "https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3",
+      portal: "pib.gov.in",
+      category: "PIB Official Release",
+    },
+  ];
+
+  const settled = await Promise.allSettled(
+    feedConfigs.map(async (cfg) => {
+      const res = await fetch(cfg.url, {
+        signal: AbortSignal.timeout(6000),
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; NammaYojanaBot/1.0)" },
+      });
+      if (!res.ok) return [];
+      const xml = await res.text();
+      return parseRssFeed(xml, cfg.portal, cfg.category);
+    })
+  );
+
+  const combined: RawFeedEntry[] = [];
+  for (const result of settled) {
+    if (result.status === "fulfilled") {
+      combined.push(...result.value);
     }
   }
 
-  return { items, summary: summaryLines.join("\n").trim() };
+  // Deduplicate by normalized title and pick the freshest 6 entries
+  const seen = new Set<string>();
+  const unique = combined
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .filter((entry) => {
+      const key = entry.title.toLowerCase().slice(0, 48);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+
+  return unique.slice(0, 6);
 }
 
 async function fetchDailyYojanaUpdates(
@@ -616,86 +715,114 @@ async function fetchDailyYojanaUpdates(
     }
   }
 
-  const targetName = LANGUAGE_NAMES[safeLang] || "Kannada (ಕನ್ನಡ script)";
-  const prompt = `Today's date is ${today}. Search official Indian and Karnataka government websites and trusted official press releases (such as sevasindhugs.karnataka.gov.in, sevasindhu.karnataka.gov.in, karnataka.gov.in, ahara.kar.nic.in, arogya.karnataka.gov.in, ssp.postmatric.karnataka.gov.in, pmkisan.gov.in, pmjay.gov.in, myscheme.gov.in, pib.gov.in) for the latest verified updates, announcements, eKYC notices, installment releases, deadlines, or new circulars about Karnataka Guarantee schemes (Gruha Lakshmi, Gruha Jyothi, Shakti, Anna Bhagya, Yuva Nidhi), Karnataka welfare schemes (Raitha Vidya Nidhi, Sandhya Suraksha, Bhagyalakshmi), and Central schemes (PM-Kisan, Ayushman Bharat, PM Awas Yojana, PM Ujjwala).
+  const rawEntries = await fetchLiveGovernmentFeeds();
 
-Write the update title, category, and summary strictly in ${targetName}. Keep official portal domains and URLs intact.
+  let items: DailyUpdateItem[] = rawEntries.map((entry) => ({
+    title: entry.title,
+    portal: entry.portal,
+    date: entry.date,
+    category: entry.category,
+    summary: entry.summary,
+    url: entry.url,
+  }));
 
-Output 6 concise updates using EXACTLY this single-line pipe format (no markdown bold, no extra pipes inside fields):
-UPDATE | <title> | <official portal domain> | <date or latest status found> | <short category> | <1-2 sentence practical citizen summary> | <https:// official or source url>
+  // Translate titles, categories, and short summaries cleanly using text-only Gemini (free-tier safe)
+  if (items.length > 0 && safeLang !== "en-IN" && process.env.GEMINI_API_KEY) {
+    try {
+      const targetName = LANGUAGE_NAMES[safeLang] || "Kannada (ಕನ್ನಡ script)";
+      const batchInput = items.map((item, i) => ({
+        i,
+        title: item.title,
+        category: item.category,
+        summary: item.summary,
+      }));
 
-Only include verifiable facts found in search results; if an exact day is not listed, state the month/year or "Active notice" honestly. Do not invent fake deadlines or amounts.`;
+      const interaction = await ai.interactions.create({
+        model: "gemini-4-hydrogen",
+        input: JSON.stringify(batchInput),
+        system_instruction: `Translate each item's title, category, and summary faithfully into clear, natural ${targetName}. Keep official portal names, scheme names, rupee amounts, and dates accurate. Return ONLY a JSON array matching the input indices.`,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                i: { type: "integer" },
+                title: { type: "string" },
+                category: { type: "string" },
+                summary: { type: "string" },
+              },
+              required: ["i", "title", "category", "summary"],
+            },
+          },
+        },
+        generation_config: { thinking_level: "low" },
+        store: false,
+      });
 
-  const interaction = await ai.interactions.create({
-    model: "gemini-4-hydrogen",
-    input: prompt,
-    tools: [{ type: "google_search" }],
-    generation_config: {
-      thinking_level: "low",
-    },
-    store: false,
-  });
+      const translatedRows = JSON.parse((interaction.output_text || "[]").trim()) as Array<{
+        i: number;
+        title?: string;
+        category?: string;
+        summary?: string;
+      }>;
 
-  const rawText = (interaction.output_text || "").trim();
-  const sourcesByUrl = new Map<string, { url: string; title?: string }>();
-
-  for (const step of interaction.steps ?? []) {
-    if (step.type === "model_output") {
-      for (const block of step.content ?? []) {
-        if (block.type === "text") {
-          for (const ann of block.annotations ?? []) {
-            const typed = ann as { type?: string; url?: string; title?: string };
-            if (typed.type === "url_citation" && typed.url && /^https?:\/\//i.test(typed.url)) {
-              if (!sourcesByUrl.has(typed.url)) {
-                sourcesByUrl.set(typed.url, { url: typed.url, title: typed.title });
+      if (Array.isArray(translatedRows)) {
+        const byIdx = new Map(translatedRows.map((r) => [r.i, r]));
+        items = items.map((item, idx) => {
+          const tr = byIdx.get(idx);
+          return tr
+            ? {
+                ...item,
+                title: tr.title?.trim() || item.title,
+                category: tr.category?.trim() || item.category,
+                summary: tr.summary?.trim() || item.summary,
               }
-            }
-          }
-        }
+            : item;
+        });
       }
+    } catch (err) {
+      // Gracefully keep original live RSS items if translation hits temporary rate limit
+      console.warn("Daily updates translation skipped:", safeErrorSummary(err));
     }
   }
 
-  const parsed = parseDailyUpdateLines(rawText);
-  const sources = Array.from(sourcesByUrl.values());
-
-  // Attach verified source URLs to items missing a URL when available
-  const items = parsed.items.map((item, idx) => ({
-    ...item,
-    url: item.url || sources[idx]?.url || "",
-  }));
+  const sources = items
+    .filter((i) => i.url)
+    .map((i) => ({ url: i.url, title: i.portal }));
 
   const payload: DailyUpdatesPayload = {
     date: today,
     updatedAt: new Date().toISOString(),
     language: safeLang,
     items,
-    summary: items.length === 0 ? rawText : parsed.summary,
+    summary:
+      items.length === 0
+        ? "No live RSS items returned at this moment. Use the official government portal directory below for direct updates."
+        : "",
     sources,
   };
 
-  dailyUpdatesCache.set(cacheKey, {
-    expiresAt: Date.now() + DAILY_CACHE_TTL_MS,
-    payload,
-  });
+  if (items.length > 0) {
+    dailyUpdatesCache.set(cacheKey, {
+      expiresAt: Date.now() + DAILY_CACHE_TTL_MS,
+      payload,
+    });
+  }
 
   return { payload, cached: false };
 }
 
 app.get("/api/daily-updates", async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: "Server API key is not configured. Please check Settings > Secrets.",
-      });
-      return;
-    }
     const lang = typeof req.query.lang === "string" ? req.query.lang : "kn-IN";
     const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
     const { payload, cached } = await fetchDailyYojanaUpdates(lang, forceRefresh);
     res.json({ ...payload, cached });
   } catch (err) {
-    console.error("Daily updates GET error:", err);
+    console.error("Daily updates GET error:", safeErrorSummary(err));
     res.status(500).json({
       error: "Could not fetch live government scheme updates right now. Please try refreshing.",
     });
@@ -704,12 +831,6 @@ app.get("/api/daily-updates", async (req, res) => {
 
 app.post("/api/daily-updates", async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({
-        error: "Server API key is not configured. Please check Settings > Secrets.",
-      });
-      return;
-    }
     const { language = "kn-IN", forceRefresh = false } = req.body || {};
     const { payload, cached } = await fetchDailyYojanaUpdates(
       typeof language === "string" ? language : "kn-IN",
@@ -717,7 +838,7 @@ app.post("/api/daily-updates", async (req, res) => {
     );
     res.json({ ...payload, cached });
   } catch (err) {
-    console.error("Daily updates POST error:", err);
+    console.error("Daily updates POST error:", safeErrorSummary(err));
     res.status(500).json({
       error: "Could not fetch live government scheme updates right now. Please try refreshing.",
     });
@@ -809,7 +930,7 @@ app.post("/api/maps-assistant", async (req, res) => {
       places: Array.from(placesByUrl.values()),
     });
   } catch (err) {
-    console.error("Maps Grounding API error:", err);
+    console.error("Maps Grounding API error:", safeErrorSummary(err));
     res.status(500).json({
       error: "Unable to look up nearby centers right now. Please try searching on the map.",
     });
