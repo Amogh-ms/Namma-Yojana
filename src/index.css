@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", "Noto Serif Kannada", Georgia, serif;
+  --font-sans: "DM Sans", "Noto Sans Kannada", system-ui, -apple-system, sans-serif;
+  --font-kannada-serif: "Noto Serif Kannada", "Fraunces", Georgia, serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: #f9f7f2;
+  --color-surface: #ffffff;
+  --color-surface-muted: #f2eee6;
+  --color-line: #e4dfd5;
+  --color-line-strong: #cfc7b8;
+  --color-ink: #1e1b18;
+  --color-ink-muted: #5c554c;
+  --color-ink-subtle: #787066;
+  --color-accent: #9a2a1d;
+  --color-accent-hover: #7f2116;
+  --color-accent-soft: #f6e9e6;
+  --color-forest: #1d4d3e;
+  --color-forest-soft: #e8f1ed;
+  --color-ochre: #8c6215;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    margin: 0;
+  }
+
+  h1, h2, h3, .font-editorial {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+/* Subtle voice waveform bars using transform only (compositor-friendly) */
+@keyframes voiceBarPulse {
+  0%, 100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.voice-bar {
+  transform-origin: bottom center;
+  animation: voiceBarPulse 0.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-bar {
+    animation: none;
+    transform: scaleY(0.55);
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

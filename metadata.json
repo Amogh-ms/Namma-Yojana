@@ -1,0 +1,6 @@
+{
+  "name": "Namma Yojana",
+  "description": "Kannada-first voice assistant helping Karnataka citizens understand, check eligibility, and apply for state and central government welfare schemes.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
